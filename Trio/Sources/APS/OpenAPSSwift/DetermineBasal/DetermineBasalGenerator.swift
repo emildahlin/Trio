@@ -19,11 +19,14 @@ enum DeterminationGenerator {
         iobData: [IobResult],
         mealData: ComputedCarbs,
         autosensData: Autosens,
-        reservoirData: Decimal,
         glucose: [BloodGlucose],
         microBolusAllowed: Bool,
         trioCustomOrefVariables: TrioCustomOrefVariables,
-        currentTime: Date
+        currentTime: Date,
+        // Boost active mode runs the V1 engine, which needs the SMB record and to know whether it
+        // may persist learned state. Nil for callers that never run Boost (stock path unchanged);
+        // a Boost-active caller without a context gets the preview context.
+        boostV1Context: BoostV1CycleContext? = nil
     ) throws -> Determination? {
         let glucoseStatus = try Self.getGlucoseStatus(glucoseReadings: glucose)
         guard let glucoseStatus = glucoseStatus else { throw DeterminationError.missingInputs }
@@ -34,17 +37,28 @@ enum DeterminationGenerator {
             iobData: iobData,
             mealData: mealData,
             autosensData: autosensData,
-            reservoirData: reservoirData,
             glucoseStatus: glucoseStatus,
             microBolusAllowed: microBolusAllowed,
             trioCustomOrefVariables: trioCustomOrefVariables,
-            currentTime: currentTime
+            currentTime: currentTime,
+            // Boost pre-meal target: the post-rescue window needs the 45-min glucose low, which only
+            // this entry point holds. Nil outside Boost active mode, and for direct test callers.
+            boostRecentLowBg45Min: preferences.boostMode == .active
+                ? BoostV5Adapter.recentLowBg45Min(glucose, now: currentTime)
+                : nil,
+            boostV1Context: preferences.boostMode == .active ? (boostV1Context ?? .preview) : nil,
+            boostGlucose: glucose
         )
     }
 
     /// Internal function to implement the core determine basal logic. We have a separate function
     /// from `generate` so that we can pass GlucoseStatus values directly into the function
     /// for testing.
+    ///
+    /// The temp in force comes in, and the rate to set goes out, through
+    /// `TempBasalFunctions.roundRate`: oref compared and emitted rates as JS numbers, and a
+    /// `Decimal` built from a pump's `Double` carries binary error that a JS number never showed,
+    /// so a rate never reaches the determination, or the comparisons, with it.
     static func determineBasal(
         profile: Profile,
         preferences: Preferences,
@@ -52,11 +66,58 @@ enum DeterminationGenerator {
         iobData: [IobResult],
         mealData: ComputedCarbs,
         autosensData: Autosens,
-        reservoirData _: Decimal,
         glucoseStatus: GlucoseStatus,
         microBolusAllowed: Bool,
         trioCustomOrefVariables: TrioCustomOrefVariables,
-        currentTime: Date
+        currentTime: Date,
+        boostRecentLowBg45Min: Double? = nil,
+        boostV1Context: BoostV1CycleContext? = nil,
+        boostGlucose: [BloodGlucose] = []
+    ) throws -> Determination? {
+        let currentTemp = TempBasal(
+            duration: currentTemp.duration,
+            rate: TempBasalFunctions.roundRate(currentTemp.rate),
+            temp: currentTemp.temp,
+            timestamp: currentTemp.timestamp
+        )
+
+        var determination = try determineBasalUnrounded(
+            profile: profile,
+            preferences: preferences,
+            currentTemp: currentTemp,
+            iobData: iobData,
+            mealData: mealData,
+            autosensData: autosensData,
+            glucoseStatus: glucoseStatus,
+            microBolusAllowed: microBolusAllowed,
+            trioCustomOrefVariables: trioCustomOrefVariables,
+            currentTime: currentTime,
+            boostRecentLowBg45Min: boostRecentLowBg45Min,
+            boostV1Context: boostV1Context,
+            boostGlucose: boostGlucose
+        )
+        // read into a local first: assigning `determination?.rate` from an expression that reads
+        // `determination` overlaps the write access the optional chain opens
+        if let rate = determination?.rate {
+            determination?.rate = TempBasalFunctions.roundRate(rate)
+        }
+        return determination
+    }
+
+    private static func determineBasalUnrounded(
+        profile: Profile,
+        preferences: Preferences,
+        currentTemp: TempBasal,
+        iobData: [IobResult],
+        mealData: ComputedCarbs,
+        autosensData: Autosens,
+        glucoseStatus: GlucoseStatus,
+        microBolusAllowed: Bool,
+        trioCustomOrefVariables: TrioCustomOrefVariables,
+        currentTime: Date,
+        boostRecentLowBg45Min: Double?,
+        boostV1Context: BoostV1CycleContext?,
+        boostGlucose: [BloodGlucose]
     ) throws -> Determination? {
         var autosensData = autosensData
 
@@ -69,6 +130,85 @@ enum DeterminationGenerator {
         )
 
         let currentGlucose: Decimal = glucoseStatus.glucose
+
+        let dynamicIsfResult = DynamicISF.calculate(
+            profile: profile,
+            preferences: preferences,
+            currentGlucose: currentGlucose,
+            trioCustomOrefVariables: trioCustomOrefVariables
+        )
+
+        if let dynamicIsfResult = dynamicIsfResult {
+            autosensData = Autosens(
+                ratio: dynamicIsfResult.ratio,
+                newisf: autosensData.newisf,
+                deviationsUnsorted: autosensData.deviationsUnsorted,
+                timestamp: autosensData.timestamp
+            )
+        }
+        let (sensitivityRatio, updateAutosensRatio) = calculateSensitivityRatio(
+            currentGlucose: currentGlucose,
+            profile: profile,
+            autosens: autosensData,
+            targetGlucose: profile.profileTarget(trioCustomOrefVariables: trioCustomOrefVariables) ?? 120,
+            temptargetSet: profile.temptargetSet ?? false,
+            dynamicIsfResult: dynamicIsfResult
+        )
+        if updateAutosensRatio {
+            autosensData = Autosens(
+                ratio: sensitivityRatio,
+                newisf: autosensData.newisf,
+                deviationsUnsorted: autosensData.deviationsUnsorted,
+                timestamp: autosensData.timestamp
+            )
+        }
+
+        // Trio's ISF and basal ratio as stock oref works them out: the profile ISF with the override,
+        // divided by autosens, Trio's dynamic ratio or a temp target's ratio. Boost uses this ISF as
+        // presented (8 December 2026); Boost's own dynamic ISF is removed.
+        let baseSensitivity = profile.sens ?? profile.sensitivityFor(time: currentTime)
+        let stockSensitivity = computeAdjustedSensitivity(
+            sensitivity: baseSensitivity,
+            sensitivityRatio: sensitivityRatio,
+            trioCustomOrefVariables: trioCustomOrefVariables
+        )
+        // The ratio stock oref applies to basal: none under Trio's dynamic ISF unless Adjust Basal is on.
+        let stockBasalRatio: Decimal = dynamicIsfResult.map { profile.tddAdjBasal ? $0.tddRatio : 1 } ?? sensitivityRatio
+
+        // Boost active: the determination is AAPS's V1 Boost engine (BoostV1Engine), which carries
+        // its own stale-data, low-glucose and SMB logic. Only Trio's check that the running temp
+        // matches the pump record runs first.
+        if preferences.boostMode == .active, let boostV1Context {
+            guard let lastTemp = iobData.first?.lastTemp else { throw DeterminationError.missingIob }
+            if let reason = checkCurrentTempBasalRateSafety(
+                currentTemp: currentTemp,
+                lastTempTarget: lastTemp,
+                currentTime: currentTime
+            ) {
+                return Determination(
+                    id: UUID(), reason: reason, units: nil, insulinReq: nil, eventualBG: nil, sensitivityRatio: nil,
+                    rate: 0, duration: 0, iob: nil, cob: nil, predictions: nil, deliverAt: currentTime, carbsReq: nil,
+                    temp: .absolute, bg: nil, reservoir: nil, isf: nil, timestamp: nil, tdd: nil, current_target: nil,
+                    minDelta: nil, expectedDelta: nil, minGuardBG: nil, minPredBG: nil, threshold: nil, carbRatio: nil,
+                    received: false
+                )
+            }
+            return try BoostV1Determination.determine(
+                profile: profile,
+                preferences: preferences,
+                currentTemp: currentTemp,
+                iobData: iobData,
+                mealData: mealData,
+                trioSensitivity: stockSensitivity,
+                basalRatio: stockBasalRatio,
+                glucoseStatus: glucoseStatus,
+                glucose: boostGlucose,
+                microBolusAllowed: microBolusAllowed,
+                trioCustomOrefVariables: trioCustomOrefVariables,
+                currentTime: currentTime,
+                context: boostV1Context
+            )
+        }
 
         if let errorDetermination = try handleTempBasalCases(
             glucoseStatus: glucoseStatus,
@@ -120,37 +260,15 @@ enum DeterminationGenerator {
             )
         }
 
-        let dynamicIsfResult = DynamicISF.calculate(
-            profile: profile,
-            preferences: preferences,
-            currentGlucose: currentGlucose,
-            trioCustomOrefVariables: trioCustomOrefVariables
-        )
-
-        if let dynamicIsfResult = dynamicIsfResult {
-            autosensData = Autosens(
-                ratio: dynamicIsfResult.ratio,
-                newisf: autosensData.newisf,
-                deviationsUnsorted: autosensData.deviationsUnsorted,
-                timestamp: autosensData.timestamp
-            )
-        }
-        let (sensitivityRatio, updateAutosensRatio) = calculateSensitivityRatio(
-            currentGlucose: currentGlucose,
-            profile: profile,
-            autosens: autosensData,
-            targetGlucose: profile.profileTarget(trioCustomOrefVariables: trioCustomOrefVariables) ?? 120,
-            temptargetSet: profile.temptargetSet ?? false,
-            dynamicIsfResult: dynamicIsfResult
-        )
-        if updateAutosensRatio {
-            autosensData = Autosens(
-                ratio: sensitivityRatio,
-                newisf: autosensData.newisf,
-                deviationsUnsorted: autosensData.deviationsUnsorted,
-                timestamp: autosensData.timestamp
-            )
-        }
+        // Boost active mode: the activity profile % from the classifier snapshot (100 = none),
+        // fresh-guarded (≤30 min). Used for both basal scaling and the ISF 100/profile% scaling.
+        let boostActive = preferences.boostMode == .active
+        let boostProfilePercent: Double = {
+            guard boostActive,
+                  let snap = BoostActivityStore.shared.snapshot,
+                  currentTime.timeIntervalSince(snap.updatedAt) <= 1800 else { return 100 }
+            return snap.profilePercent
+        }()
 
         var basal = profile.currentBasal ?? profile.basalFor(time: currentTime)
         basal *= trioCustomOrefVariables.overrideFactor()
@@ -170,16 +288,18 @@ enum DeterminationGenerator {
             )
         }
 
-        // this is the `sens` variable in JS, it's the adjusted sensitivity
-        let adjustedSensitivity = computeAdjustedSensitivity(
-            sensitivity: profile.sens ?? profile.sensitivityFor(time: currentTime),
-            sensitivityRatio: sensitivityRatio,
-            trioCustomOrefVariables: trioCustomOrefVariables
-        )
-
-        let (adjustedGlucoseTargets, threshold) = adjustGlucoseTargets(
+        // this is the `sens` variable in JS, it's the adjusted sensitivity. Boost active scales Trio's
+        // ISF and basal by its activity profile % (active lower, inactive higher), as an AAPS percentage
+        // profile switch scales the profile.
+        var adjustedSensitivity = stockSensitivity
+        if boostProfilePercent != 100 {
+            basal = (basal * Decimal(boostProfilePercent) / 100).jsRounded(scale: 3)
+            adjustedSensitivity = (stockSensitivity * 100 / Decimal(boostProfilePercent)).jsRounded(scale: 1)
+        }
+        let targetAutosens = autosensData
+        let (computedTargets, threshold) = adjustGlucoseTargets(
             profile: profile,
-            autosens: autosensData,
+            autosens: targetAutosens,
             trioCustomOrefVariables: trioCustomOrefVariables,
             temptargetSet: profile.temptargetSet ?? false,
             targetGlucose: profile.minBg ?? 100,
@@ -187,6 +307,24 @@ enum DeterminationGenerator {
             maxGlucose: profile.maxBg ?? 180,
             noise: 1
         )
+        var adjustedGlucoseTargets = computedTargets
+
+        // Boost V6: in active mode, fire an anticipatory low target inside the learned pre-meal
+        // window (lower-only), so insulinReq rises before carbs land. Suppressed during exercise.
+        let boostPreMeal = boostPreMealTarget(
+            preferences: preferences,
+            profile: profile,
+            trioCustomOrefVariables: trioCustomOrefVariables,
+            currentTargetGlucose: adjustedGlucoseTargets.targetGlucose,
+            recentLowBg45Min: boostRecentLowBg45Min ?? .infinity,
+            currentTime: currentTime
+        )
+        let boostPreMealNote = boostPreMeal.note
+        if let preTarget = boostPreMeal.target {
+            adjustedGlucoseTargets.targetGlucose = preTarget
+            adjustedGlucoseTargets.minGlucose = min(adjustedGlucoseTargets.minGlucose, preTarget)
+            adjustedGlucoseTargets.maxGlucose = min(adjustedGlucoseTargets.maxGlucose, preTarget)
+        }
 
         let glucoseImpactSeries = buildGlucoseImpactSeries(iobDataSeries: iobData, sensitivity: adjustedSensitivity)
         let glucoseImpactSeriesWithZeroTemp = buildGlucoseImpactSeries(
@@ -353,6 +491,9 @@ enum DeterminationGenerator {
         // Add carbs message after smbReason to match JS order
         if let carbsReq = dosingInputs.carbsRequired {
             reason += "\(carbsReq.carbs) add'l carbs req w/in \(carbsReq.minutes)m; "
+        }
+        if let boostPreMealNote {
+            reason += boostPreMealNote
         }
 
         var determination = Determination(
@@ -557,6 +698,58 @@ enum DeterminationGenerator {
         )
     }
 
+    /// The V6 anticipatory pre-meal target for this cycle (AAPS 7b), lower-only: the target to use
+    /// when it applies and is below `currentTargetGlucose`, and a reason note when it was suppressed.
+    /// Active mode only; suppressed during exercise, inside the night window, while asleep, under a
+    /// temp target or an override target, in the post-rescue window (AAPS a33752c9aa #8) and in the
+    /// post-exercise recovery window (AAPS `inRecovery`). The stores are parameters for the tests.
+    static func boostPreMealTarget(
+        preferences: Preferences,
+        profile: Profile,
+        trioCustomOrefVariables: TrioCustomOrefVariables,
+        currentTargetGlucose: Decimal,
+        recentLowBg45Min: Double,
+        currentTime: Date,
+        activityStore: BoostActivityStore = .shared,
+        mealTimeStore: BoostMealTimeStore = .shared
+    ) -> (target: Decimal?, note: String?) {
+        guard preferences.boostMode == .active,
+              preferences.boostV6PreMealEnabled,
+              !activityStore.flags(now: currentTime).exerciseActive
+        else { return (nil, nil) }
+        let offsetMs = Double(TimeZone.current.secondsFromGMT(for: currentTime)) * 1000.0
+        let nowMin = Calendar.current.component(.hour, from: currentTime) * 60
+            + Calendar.current.component(.minute, from: currentTime)
+        let leadMax = Int((preferences.boostV6PreMealLeadMin as NSDecimalNumber).doubleValue)
+        let nightWindow = BoostV5Adapter.nightWindowMinutes(preferences)
+        let history = mealTimeStore.historyWithoutNightEvents(
+            nightStartMin: nightWindow.start, nightEndMin: nightWindow.end, localOffsetMs: offsetMs
+        )
+        guard MealTimeLearner.preMealWindow(history, nowMin: nowMin, localOffsetMs: offsetMs, leadMaxMin: leadMax) != nil
+        else { return (nil, nil) }
+        if let why = MealTimeLearner.preMealTargetBlock(
+            inNightWindow: BoostGate.inNightWindow(
+                nowMinuteOfDay: nowMin, startMinute: nightWindow.start, endMinute: nightWindow.end
+            ),
+            sleepState: activityStore.sleep(now: currentTime).state,
+            tempTargetActive: profile.temptargetSet ?? false,
+            // The override-target test used by Profile.profileTarget, without its temp-target clause,
+            // since a temp target blocks on its own.
+            overrideTargetActive: trioCustomOrefVariables.useOverride
+                && trioCustomOrefVariables.overrideTarget != 0 && trioCustomOrefVariables.overrideTarget != 6,
+            postRescueWindow: recentLowBg45Min < SafetyGateConstants.postRescueLowThresholdMgdl,
+            // The recovery window as V1's recovery scale reads it (BoostV1Determination).
+            inPostExerciseRecovery: preferences.boostPostExerciseEnabled
+                && activityStore.snapshot.flatMap(\.recoveryState).map {
+                    currentTime.timeIntervalSince1970 * 1000 < $0.recoveryWindowEndMs
+                } ?? false
+        ) {
+            return (nil, "V6 pre-meal SUPPRESSED (\(why)); ")
+        }
+        let preTarget = preferences.boostV6PreMealTargetMgdl
+        return (preTarget < currentTargetGlucose ? preTarget : nil, nil)
+    }
+
     static func checkDeterminationInputs(
         glucoseStatus: GlucoseStatus?,
         currentTemp _: TempBasal?,
@@ -596,7 +789,6 @@ enum DeterminationGenerator {
         let shortAvgDelta = glucoseStatus.shortAvgDelta
         let longAvgDelta = glucoseStatus.longAvgDelta
         let delta = glucoseStatus.delta
-        let device = glucoseStatus.device
 
         // Always use profile-supplied basal
         guard let profileBasal = profile.currentBasal else {
@@ -604,11 +796,7 @@ enum DeterminationGenerator {
         }
         let basal = profileBasal * trioCustomOrefVariables.overrideFactor()
 
-        // Compose tick for log
-        let tick: String = (delta > -0.5) ? "+\(delta.rounded(toPlaces: 0))" : "\(delta.rounded(toPlaces: 0))"
         let minDelta = min(delta, shortAvgDelta)
-        let minAvgDelta = min(shortAvgDelta, longAvgDelta)
-        let maxDelta = max(delta, shortAvgDelta, longAvgDelta)
 
         var reason = ""
 

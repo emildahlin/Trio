@@ -57,7 +57,7 @@ struct LoopStatusView: View {
 
                 if let errorMessage = state.errorMessage, let date = state.errorDate {
                     Group {
-                        Text("Loop at \(Formatter.dateFormatter.string(from: date)) failed.").font(.headline)
+                        Text("Loop at \(date.formatted(.timeOfDay)) failed.").font(.headline)
                             .font(.headline)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(errorMessage).font(.caption).fixedSize(horizontal: false, vertical: true)
@@ -65,6 +65,34 @@ struct LoopStatusView: View {
                 }
 
                 if let determination = state.determinationsFromPersistence.first {
+                    // The readable Boost summary that leads the Nightscout reason, one part per line.
+                    let record = BoostRecordStore.shared.record(deliverAt: determination.deliverAt)
+                    if let record {
+                        Text("Boost").bold().padding(.top)
+                        ForEach(
+                            record.summary(delivered: determination.enacted, mmol: state.units == .mmolL)
+                                .components(separatedBy: " | "),
+                            id: \.self
+                        ) { line in
+                            Text(line)
+                                .font(.subheadline)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    // Heart rate and steps as Boost last read them (refreshed every few minutes, stale after 30).
+                    if let snap = BoostActivityStore.shared.snapshot, Date().timeIntervalSince(snap.updatedAt) <= 1800 {
+                        Text("Heart Rate and Steps").bold().padding(.top)
+                        ForEach(
+                            snap.displayLines(activityPct: record?.isf.activityPct, dosing: record?.mode == "active"),
+                            id: \.self
+                        ) { line in
+                            Text(line)
+                                .font(.subheadline)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
                     Text("Latest Raw Algorithm Output")
                         .bold()
                         .padding(.top)
@@ -87,7 +115,7 @@ struct LoopStatusView: View {
                     Text(
                         self
                             .parseReasonConclusion(
-                                determination.reasonConclusion,
+                                orefConclusion(determination),
                                 isMmolL: state.units == .mmolL
                             )
                     )
@@ -205,7 +233,7 @@ struct LoopStatusView: View {
                 : String(localized: "Trio has not looped in \(roundedMinutes) minutes.")
         }
 
-        let time = Formatter.dateFormatter.string(from: deliverAt)
+        let time = deliverAt.formatted(.timeOfDay)
         return isOpenLoop
             ? String(localized: "Determined at \(time)")
             : String(localized: "Enacted at \(time)")
@@ -316,8 +344,19 @@ struct LoopStatusView: View {
         return updatedConclusion.capitalizingFirstLetter()
     }
 
+    /// The algorithm's conclusion without Boost's debug tokens, which are appended after it and shown above in words.
+    private func orefConclusion(_ determination: OrefDetermination) -> String {
+        let reason = determination.reason ?? ""
+        let oref = reason.range(of: BoostRecord.boostTokenStart).map { String(reason[..<$0.lowerBound]) } ?? reason
+        return oref.components(separatedBy: "; ").last ?? ""
+    }
+
     private func getComputedTags(_ determination: OrefDetermination) -> [String] {
+        // Boost joins some reason parts with ";" and no space, so split those into separate tags.
         var tags: [String] = determination.reasonParts
+            .flatMap { $0.components(separatedBy: ";") }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
 
         if state.isSmoothingEnabled {
             tags.append("Smoothing: On")

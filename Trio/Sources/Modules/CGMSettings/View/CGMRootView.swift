@@ -92,6 +92,20 @@ extension CGMSettings {
                     }.listRowBackground(Color.chart)
                 }
 
+                if state.cgmCurrent.type == .plugin,
+                   state.fetchGlucoseManager?.cgmManager != nil,
+                   state.cgmCurrent.id == state.fetchGlucoseManager?.cgmGlucosePluginId
+                {
+                    Section {
+                        LogShareRow(
+                            title: "Share CGM Logs",
+                            footnote: "Creates one file you can send when asking for help.",
+                            kinds: [.cgm],
+                            logExport: state.logExport
+                        )
+                    }.listRowBackground(Color.chart)
+                }
+
                 SettingInputSection(
                     decimalValue: $decimalPlaceholder,
                     booleanValue: $state.smoothGlucose,
@@ -106,7 +120,7 @@ extension CGMSettings {
                     units: state.units,
                     type: .boolean,
                     label: String(localized: "Smooth Glucose Value"),
-                    miniHint: String(localized: "Smooth CGM readings using exponential smoothing."),
+                    miniHint: String(localized: "Smooth CGM readings before Trio doses from them."),
                     verboseHint: VStack(alignment: .leading, spacing: 10) {
                         Text("Default: OFF").bold()
 
@@ -139,6 +153,18 @@ extension CGMSettings {
                         )
                     }
                 )
+
+                if state.smoothGlucose {
+                    Section(
+                        footer: Text(
+                            "Exponential is the established smoother. Adaptive (UKF) is a Kalman filter that learns your sensor's noise; it is under evaluation. Whichever is not selected still runs and is written to the CGM log, so the two can be compared."
+                        )
+                    ) {
+                        Picker(String(localized: "Smoother"), selection: $state.glucoseSmoother) {
+                            ForEach(GlucoseSmoother.allCases) { Text($0.displayName).tag($0) }
+                        }
+                    }.listRowBackground(Color.chart)
+                }
             }
             .scrollContentBackground(.hidden).background(appState.trioBackgroundColor(for: colorScheme))
             .onAppear(perform: configureView)

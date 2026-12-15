@@ -23,15 +23,12 @@ enum DosingEngine {
         trioCustomOrefVariables: TrioCustomOrefVariables,
         clock: Date
     ) throws -> Bool {
-        if trioCustomOrefVariables.smbIsOff {
-            return false
-        }
-
-        if try isSmbScheduledOff(trioCustomOrefVariables: trioCustomOrefVariables, clock: clock) {
-            return false
-        }
-
-        if !profile.allowSMBWithHighTemptarget, profile.temptargetSet == true, adjustedTargetGlucose > 100 {
+        if try smbHardDisabledByUserLevers(
+            profile: profile,
+            adjustedTargetGlucose: adjustedTargetGlucose,
+            trioCustomOrefVariables: trioCustomOrefVariables,
+            clock: clock
+        ) {
             return false
         }
 
@@ -82,6 +79,33 @@ enum DosingEngine {
             return true
         } else if startHour == endHour, currentHour == startHour {
             // one hour of scheduled off SMB
+            return true
+        }
+
+        return false
+    }
+
+    /// The explicit, user-facing "back off — no SMB" levers, extracted from `isProfileSmbEnabled`:
+    /// the master SMB-off flag, the scheduled SMB-off window, and a high temp target when the user
+    /// has not enabled "Allow SMB with high temp target". Kept separate from the positive
+    /// `enableSMB_*` conditions so the Boost active SMB override can honour these levers (e.g. a
+    /// user raising a temp target for exercise, or a scheduled off-window) without inheriting the
+    /// enable conditions — Boost still doses for detected meals where stock would not.
+    static func smbHardDisabledByUserLevers(
+        profile: Profile,
+        adjustedTargetGlucose: Decimal,
+        trioCustomOrefVariables: TrioCustomOrefVariables,
+        clock: Date
+    ) throws -> Bool {
+        if trioCustomOrefVariables.smbIsOff {
+            return true
+        }
+
+        if try isSmbScheduledOff(trioCustomOrefVariables: trioCustomOrefVariables, clock: clock) {
+            return true
+        }
+
+        if !profile.allowSMBWithHighTemptarget, profile.temptargetSet == true, adjustedTargetGlucose > 100 {
             return true
         }
 
@@ -799,7 +823,10 @@ enum DosingEngine {
             durationRequired = min(60, max(0, durationRequired))
         } else {
             // Note: we're using the fully adjusted basal here
-            smbLowTempRequired = (basal * durationRequired / 30).jsRounded(scale: 2)
+            // Intentional deviation from oref JS (basal * durationReq / 30) as that formula is,
+            // inverted, so a longer required suspension gets a higher rate instead of a lower one.
+            // See https://github.com/nightscout/Trio/issues/1359
+            smbLowTempRequired = (basal * (30 - durationRequired) / 30).jsRounded(scale: 2)
             durationRequired = 30
         }
 

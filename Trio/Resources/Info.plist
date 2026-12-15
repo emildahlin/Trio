@@ -51,6 +51,8 @@
 	<array>
 		<string>gcm-ciq</string>
 		<string>dexcomg7</string>
+		<string>dexcomoneplus</string>
+		<string>stelo</string>
 		<string>xdripswift</string>
 		<string>dexcomg6</string>
 		<string>dexcomcgm</string>
@@ -79,14 +81,18 @@
 	<string>To create events with glucose values, so they can be viewed on Apple Watch and CarPlay</string>
 	<key>NSCalendarsUsageDescription</key>
 	<string>Calendar is used to create new glucose events.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Camera is used to scan the code on your Dexcom sensor packaging.</string>
 	<key>NSContactsUsageDescription</key>
 	<string>Contact is used to create a Apple Watch complication</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>For authorized access to bolus</string>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Health App is used to store blood glucose, carbs and insulin</string>
+	<string>Health App is used to store blood glucose, carbs and insulin, and to read steps and heart rate for activity-aware dosing</string>
 	<key>NSHealthUpdateUsageDescription</key>
 	<string>Health App is used to store blood glucose, carbs and insulin</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Trio reads the iPhone's step count for activity-aware dosing while the phone is locked, when Health cannot be read</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>$(COPYRIGHT_NOTICE)</string>
 	<key>NSSupportsLiveActivities</key>
